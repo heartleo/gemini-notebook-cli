@@ -1,0 +1,69 @@
+# gitleaks configuration. `make secrets` scans the commit history and the
+# staged changes; the pre-commit hook enabled by `make hooks` scans the staged
+# changes before every commit.
+title = "gemini-notebook-cli"
+
+[extend]
+useDefault = true
+
+# Google OAuth material. Client secrets and tokens are the credentials this CLI
+# handles, so a copy in the repository would be a real leak.
+[[rules]]
+id = "google-oauth-client-secret"
+description = "Google OAuth client secret"
+regex = '''GOCSPX-[A-Za-z0-9_-]{28}'''
+keywords = ["gocspx-"]
+
+[[rules]]
+id = "google-oauth-client-id"
+description = "Google OAuth client ID"
+regex = '''[0-9]{8,}-[a-z0-9]{20,}\.apps\.googleusercontent\.com'''
+keywords = [".apps.googleusercontent.com"]
+
+[[rules]]
+id = "google-oauth-access-token"
+description = "Google OAuth access token"
+regex = '''ya29\.[A-Za-z0-9_-]{30,}'''
+keywords = ["ya29."]
+
+[[rules]]
+id = "google-oauth-refresh-token"
+description = "Google OAuth refresh token"
+regex = '''1//[A-Za-z0-9_-]{30,}'''
+keywords = ["1//"]
+
+[[rules]]
+id = "google-service-account-key"
+description = "Google service account private key file"
+regex = '''"type"\s*:\s*"service_account"'''
+keywords = ["service_account"]
+
+# Personal identifiers. The patterns are generic on purpose: the configuration
+# is committed, so it must not contain the names it is meant to catch.
+[[rules]]
+id = "local-home-directory"
+description = "Path under a user's home directory, which names the user"
+regex = '''(?i)(?:[a-z]:[\\/]+users[\\/]+|/users/|/home/)([a-z0-9._-]+)'''
+secretGroup = 1
+keywords = ["users", "/home/"]
+[[rules.allowlists]]
+description = "Placeholders and system accounts (the checked text is the user name)"
+regexes = ['''(?i)^(?:you|your-?name|user|username|name|example|runner|public|default|all|<[^>]*>|\$[a-z_]+|%[a-z_]+%)$''']
+
+[[rules]]
+id = "email-address"
+description = "Email address, which names a person"
+regex = '''[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'''
+keywords = ["@"]
+[[rules.allowlists]]
+description = "Reserved example domains, GitHub's no-reply addresses, and SSH remotes"
+regexes = ['''(?i)@(?:[a-z0-9-]+\.)*(?:example\.(?:org|com|net)|[a-z0-9-]+\.example|users\.noreply\.github\.com)$''', '''(?i)^(?:noreply|git)@''']
+
+[[rules]]
+id = "hardcoded-login-or-password"
+description = "Literal username or password assigned in code or configuration"
+regex = '''(?i)\b(?:password|passwd|pwd|username|user_?name|login)\b\s*(?::=|[:=])\s*["'][^"'\s]{3,}["']'''
+keywords = ["password", "passwd", "pwd", "username", "user_name", "login"]
+[[rules.allowlists]]
+description = "Obvious placeholders and test fixtures"
+regexes = ['''(?i)["'](?:example|fixture|test|dummy|changeme|redacted|your[a-z_-]*|<[^>]*>)[^"']*["']''']

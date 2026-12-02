@@ -1,0 +1,78 @@
+name: Release
+
+# Push a tag such as v0.1.0 to build and publish binaries. The binaries embed
+# no credentials: users sign in with their own OAuth client, ADC, or token.
+
+on:
+  push:
+    tags: ["v*"]
+
+# A job's permissions replace the workflow's, they do not add to them, so the
+# job lists everything it needs and the workflow grants nothing by default.
+permissions: {}
+
+# Never cancel a release that is already running.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      # Signing the build provenance.
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        # Actions in this job see the publishing token, so each is pinned to a
+        # commit SHA; Dependabot keeps the pins current.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A tag can be pushed from any commit, but a release must be what main
+      # shipped: refuse a tag whose commit is not on main.
+      - name: Require a tag on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main; tag a commit that has been merged"
+            exit 1
+          fi
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # Release binaries embed this toolchain's standard library; it must
+      # match the go line in go.mod.
+      - name: Go version
+        run: go version
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+      - name: Build
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          make cross VERSION="$VERSION"
+          mkdir dist
+          mv gemini-notebook-cli-* dist/
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag
+
+      # Signed build provenance ties every binary and the checksums to this
+      # workflow run and commit; `gh attestation verify` checks it.
+      - name: Attest release artifacts
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
