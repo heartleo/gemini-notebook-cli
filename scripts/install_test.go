@@ -83,13 +83,15 @@ func cliBinary(t *testing.T) string {
 // release is a fake GitHub release: one binary, its checksum file, and a log of
 // the paths that were requested.
 type release struct {
-	asset    string
-	binary   []byte // served as the asset
-	sums     []byte // served as SHA256SUMS.txt
-	notFound bool   // answer 404 for the asset
+	asset     string
+	binary    []byte // served as the asset
+	sums      []byte // served as SHA256SUMS.txt
+	staleSums []byte // when set, served as SHA256SUMS.txt for the first request only
+	notFound  bool   // answer 404 for the asset
 
-	mu       sync.Mutex
-	requests []string
+	mu         sync.Mutex
+	requests   []string
+	sumsServed int
 }
 
 func sumLine(name string, data []byte) string {
@@ -116,6 +118,14 @@ func (r *release) serve(w http.ResponseWriter, req *http.Request) {
 	file := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
 	switch {
 	case file == "SHA256SUMS.txt":
+		r.mu.Lock()
+		r.sumsServed++
+		first := r.sumsServed == 1
+		r.mu.Unlock()
+		if first && r.staleSums != nil {
+			_, _ = w.Write(r.staleSums)
+			return
+		}
 		_, _ = w.Write(r.sums)
 	case file == r.asset && !r.notFound:
 		_, _ = w.Write(r.binary)
@@ -337,6 +347,111 @@ func TestPowerShellInstallerDoesNotUseGetFileHash(t *testing.T) {
 	}
 }
 
+func sumsRequests(rel *release) int {
+	count := 0
+	for _, p := range rel.paths() {
+		if strings.HasSuffix(p, "/SHA256SUMS.txt") {
+			count++
+		}
+	}
+	return count
+}
+
+// With "latest", a release published between the two downloads pairs the
+// binary of one release with the checksums of another. That is not tampering,
+// so the installer starts over once. A pinned version cannot change under it,
+// and a binary that really does not match still fails after the second try.
+func TestLatestStartsOverOnceWhenTheReleaseChangesMidDownload(t *testing.T) {
+	t.Parallel()
+	cli := readFile(t, cliBinary(t))
+	for _, ins := range installers(t) {
+		stale := func() []byte { return []byte(sumLine(ins.asset, []byte("the previous release"))) }
+		t.Run(ins.name+"/latest recovers", func(t *testing.T) {
+			rel, base := newRelease(t, ins.asset, cli)
+			rel.staleSums = stale()
+			dir := t.TempDir()
+			res := ins.run(t, environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir))
+			if res.code != 0 {
+				t.Fatalf("exit %d: %s", res.code, res.output)
+			}
+			if string(readFile(t, filepath.Join(dir, ins.target))) != string(cli) {
+				t.Fatal("the installed file is not the served binary")
+			}
+			if got := sumsRequests(rel); got != 2 {
+				t.Errorf("the checksum file was fetched %d times, want 2", got)
+			}
+		})
+		t.Run(ins.name+"/a pinned version does not start over", func(t *testing.T) {
+			rel, base := newRelease(t, ins.asset, cli)
+			rel.staleSums = stale()
+			dir := t.TempDir()
+			res := ins.run(t, environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir, "GEMINI_NOTEBOOK_CLI_VERSION=v0.1.0"))
+			if res.code == 0 || !strings.Contains(strings.ToLower(res.output), "checksum mismatch") {
+				t.Fatalf("a pinned download that fails verification was accepted: %+v", res)
+			}
+			if got := sumsRequests(rel); got != 1 {
+				t.Errorf("the checksum file was fetched %d times, want 1", got)
+			}
+			if got := entries(t, dir); len(got) != 0 {
+				t.Errorf("files were installed: %v", got)
+			}
+		})
+		t.Run(ins.name+"/a tampered binary still fails", func(t *testing.T) {
+			rel, base := newRelease(t, ins.asset, cli)
+			rel.binary = append(append([]byte(nil), rel.binary...), 'x')
+			dir := t.TempDir()
+			res := ins.run(t, environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir))
+			if res.code == 0 || !strings.Contains(strings.ToLower(res.output), "checksum mismatch") {
+				t.Fatalf("a tampered download was accepted: %+v", res)
+			}
+			if got := entries(t, dir); len(got) != 0 {
+				t.Errorf("files were installed: %v", got)
+			}
+		})
+	}
+}
+
+// A terminal opened before an earlier install lacks the directory although the
+// persistent user PATH already has it, so the PATH of the current session has
+// to be brought up to date on its own, not only when the persistent one changed.
+// The tests leave the persistent PATH alone and still expect the session to get it.
+func TestPowerShellInstallerUpdatesThePathOfTheCurrentSession(t *testing.T) {
+	t.Parallel()
+	cli := readFile(t, cliBinary(t))
+	for _, ins := range installers(t) {
+		if ins.shell {
+			continue
+		}
+		t.Run(ins.name, func(t *testing.T) {
+			_, base := newRelease(t, ins.asset, cli)
+			dir := filepath.Join(t.TempDir(), "bin")
+			powershell, err := exec.LookPath("powershell.exe")
+			if err != nil {
+				t.Skip("no Windows PowerShell")
+			}
+			env := environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir)
+			command := "& ./install.ps1; Write-Output ('SESSION-PATH=' + $env:Path)"
+			res := execute(t, env, powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command)
+			if res.code != 0 {
+				t.Fatalf("exit %d: %s", res.code, res.output)
+			}
+			found := false
+			for line := range strings.Lines(res.output) {
+				if value, ok := strings.CutPrefix(strings.TrimSpace(line), "SESSION-PATH="); ok {
+					for _, entry := range filepath.SplitList(value) {
+						if strings.EqualFold(filepath.Clean(entry), filepath.Clean(dir)) {
+							found = true
+						}
+					}
+				}
+			}
+			if !found {
+				t.Errorf("the session PATH does not contain %s: %s", dir, res.output)
+			}
+		})
+	}
+}
+
 // A download that does not match its checksum must install nothing and leave
 // an existing install untouched.
 func TestRefusesADownloadThatFailsVerification(t *testing.T) {
@@ -389,8 +504,21 @@ func TestRejectsBadInputBeforeAnyRequest(t *testing.T) {
 	}{
 		{"version with shell characters", func(string) []string { return []string{"GEMINI_NOTEBOOK_CLI_VERSION=v1;touch x"} }, "invalid version"},
 		{"version that is not a version", func(string) []string { return []string{"GEMINI_NOTEBOOK_CLI_VERSION=main"} }, "invalid version"},
-		{"plain http to a remote host", func(string) []string { return []string{"GEMINI_NOTEBOOK_CLI_BASE_URL=http://example.org/releases"} }, "https"},
-		{"a scheme that is not http", func(string) []string { return []string{"GEMINI_NOTEBOOK_CLI_BASE_URL=ftp://example.org"} }, "https"},
+		{"plain http to a remote host", func(string) []string { return []string{"GEMINI_NOTEBOOK_CLI_BASE_URL=http://example.org/releases"} }, "must be an https url"},
+		{"a scheme that is not http", func(string) []string { return []string{"GEMINI_NOTEBOOK_CLI_BASE_URL=ftp://example.org"} }, "must be an https url"},
+		// The real host of these is example.org: what precedes the @ is user information.
+		{"loopback host with user information", func(string) []string {
+			return []string{"GEMINI_NOTEBOOK_CLI_BASE_URL=http://localhost:80@example.org/releases"}
+		}, "must be an https url"},
+		{"loopback address with user information", func(string) []string {
+			return []string{"GEMINI_NOTEBOOK_CLI_BASE_URL=http://127.0.0.1:80@example.org/releases"}
+		}, "must be an https url"},
+		{"user information on an https URL", func(string) []string {
+			return []string{"GEMINI_NOTEBOOK_CLI_BASE_URL=https://user:secret@example.org/releases"}
+		}, "must be an https url"},
+		{"loopback with a port that is not a number", func(string) []string {
+			return []string{"GEMINI_NOTEBOOK_CLI_BASE_URL=http://localhost:abc/releases"}
+		}, "must be an https url"},
 	}
 	for _, ins := range installers(t) {
 		for _, tt := range cases {
@@ -487,7 +615,15 @@ func TestShellFlagsDefaultsAndPathHint(t *testing.T) {
 		if lastCall < 0 {
 			t.Fatal("install.sh does not end with a call to main")
 		}
-		for name, cut := range map[string]int{"before the call to main": lastCall, "in the middle": len(full) / 2} {
+		// The last line is a command in itself: a download that stops right after
+		// "main" must not run it, or the flags that followed would be dropped.
+		cuts := map[string]int{
+			"before the call to main":  lastCall,
+			"after the word main":      lastCall + len("main"),
+			"before the closing brace": lastCall + len("main \"$@\""),
+			"in the middle":            len(full) / 2,
+		}
+		for name, cut := range cuts {
 			dir := filepath.Join(t.TempDir(), "bin")
 			script := filepath.Join(t.TempDir(), "install.sh")
 			if err := os.WriteFile(script, []byte(full[:cut]), 0o644); err != nil {

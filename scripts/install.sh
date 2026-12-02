@@ -66,13 +66,32 @@ normalize_version() {
 	echo "$v"
 }
 
-# HTTPS only; plain HTTP is accepted for a loopback test server.
+# HTTPS only; plain HTTP is accepted for a loopback test server. The authority is
+# what lies between "://" and the first / ? or #. It may not carry user
+# information (an @): "http://localhost:80@host" names host, not localhost.
 check_base() {
+	bad="GEMINI_NOTEBOOK_CLI_BASE_URL must be an https URL (http only for a loopback server): $1"
 	case "$1" in
-	https://*) ;;
-	http://127.0.0.1 | http://127.0.0.1[:/]* | http://localhost | http://localhost[:/]*) ;;
-	"http://[::1]" | "http://[::1]"[:/]*) ;;
-	*) die "GEMINI_NOTEBOOK_CLI_BASE_URL must be an https URL (http only for a loopback server): $1" ;;
+	https://* | http://*) ;;
+	*) die "$bad" ;;
+	esac
+	rest=${1#*://}
+	authority=${rest%%[/?#]*}
+	case "$authority" in
+	"" | *@*) die "$bad" ;;
+	esac
+	case "$1" in
+	https://*) return 0 ;;
+	esac
+	case "$authority" in
+	127.0.0.1 | localhost | "[::1]") ;;
+	127.0.0.1:* | localhost:* | "[::1]":*)
+		port=${authority##*:}
+		case "$port" in
+		"" | *[!0-9]*) die "$bad" ;;
+		esac
+		;;
+	*) die "$bad" ;;
 	esac
 }
 
@@ -143,14 +162,27 @@ main() {
 	trap 'rm -rf "$tmp"; [ -z "$stage" ] || rm -f "$stage"' EXIT
 	trap 'exit 1' HUP INT TERM
 
-	say "Downloading $asset ($version)"
-	fetch "$url/$asset" "$tmp/$asset"
-	fetch "$url/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt"
+	# The binary and SHA256SUMS.txt are two requests. For "latest" a release
+	# published between them pairs the files of two releases, so one mismatch
+	# starts over; a pinned version cannot change, and a second mismatch fails.
+	attempts=1
+	[ "$version" != latest ] || attempts=2
+	attempt=1
+	while :; do
+		say "Downloading $asset ($version)"
+		fetch "$url/$asset" "$tmp/$asset"
+		fetch "$url/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt"
 
-	want=$(awk -v n="$asset" '{ f = $2; sub(/^\*/, "", f); if (f == n) { print tolower($1); exit } }' "$tmp/SHA256SUMS.txt")
-	[ -n "$want" ] || die "no checksum for $asset in SHA256SUMS.txt"
-	got=$(sha256_of "$tmp/$asset" | tr 'A-F' 'a-f')
-	[ "$want" = "$got" ] || die "checksum mismatch for $asset: expected $want, got $got"
+		want=$(awk -v n="$asset" '{ f = $2; sub(/^\*/, "", f); if (f == n) { print tolower($1); exit } }' "$tmp/SHA256SUMS.txt")
+		[ -n "$want" ] || die "no checksum for $asset in SHA256SUMS.txt"
+		got=$(sha256_of "$tmp/$asset" | tr 'A-F' 'a-f')
+		if [ "$want" = "$got" ]; then
+			break
+		fi
+		[ "$attempt" -lt "$attempts" ] || die "checksum mismatch for $asset: expected $want, got $got"
+		say "Checksum mismatch; the latest release may have changed during the download. Trying once more."
+		attempt=$((attempt + 1))
+	done
 	say "Checksum verified"
 
 	mkdir -p "$dir" || die "cannot create $dir; pass --dir with a writable directory"
@@ -177,4 +209,9 @@ main() {
 	say "Run $NAME --help, then sign in as described in the Quick start of the README."
 }
 
-main "$@"
+# A braced group is parsed to its closing brace before any of it runs. A bare
+# last line `main "$@"` would run if the download stopped right after "main",
+# with the arguments that followed it lost.
+{
+	main "$@"
+}

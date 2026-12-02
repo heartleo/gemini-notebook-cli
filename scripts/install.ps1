@@ -29,8 +29,10 @@ function Install-GeminiNotebookCli {
     $base = if ($env:GEMINI_NOTEBOOK_CLI_BASE_URL) { $env:GEMINI_NOTEBOOK_CLI_BASE_URL } else { "https://github.com/$repo/releases" }
     $base = $base.TrimEnd('/')
 
-    # HTTPS only; plain HTTP is accepted for a loopback test server.
-    if ($base -notmatch '^https://' -and $base -notmatch '^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(/|$)') {
+    # HTTPS only; plain HTTP is accepted for a loopback test server. The part before
+    # the first / ? or # is the authority: it may not carry user information (an @),
+    # or "http://localhost:80@host" would name host, not localhost.
+    if ($base -notmatch '^https://[^/?#@]+([/?#]|$)' -and $base -notmatch '^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?([/?#]|$)') {
         throw "install: GEMINI_NOTEBOOK_CLI_BASE_URL must be an https URL (http only for a loopback server): $base"
     }
     if ($version -ne 'latest') {
@@ -53,31 +55,39 @@ function Install-GeminiNotebookCli {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("$name-install-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
-        Write-Host "Downloading $asset ($version)"
-        foreach ($file in @($asset, 'SHA256SUMS.txt')) {
-            try {
-                Invoke-WebRequest -Uri "$url/$file" -OutFile (Join-Path $tmp $file) -UseBasicParsing
-            } catch {
-                throw "install: download failed: $url/$file ($($_.Exception.Message))"
+        # The binary and SHA256SUMS.txt are two requests. For "latest" a release
+        # published between them pairs the files of two releases, so one mismatch
+        # starts over; a pinned version cannot change, and a second mismatch fails.
+        $attempts = if ($version -eq 'latest') { 2 } else { 1 }
+        for ($attempt = 1; $true; $attempt++) {
+            Write-Host "Downloading $asset ($version)"
+            foreach ($file in @($asset, 'SHA256SUMS.txt')) {
+                try {
+                    Invoke-WebRequest -Uri "$url/$file" -OutFile (Join-Path $tmp $file) -UseBasicParsing
+                } catch {
+                    throw "install: download failed: $url/$file ($($_.Exception.Message))"
+                }
             }
-        }
 
-        $want = $null
-        foreach ($line in Get-Content -LiteralPath (Join-Path $tmp 'SHA256SUMS.txt')) {
-            if ($line -match '^([0-9a-fA-F]{64})\s+\*?(\S.*?)\s*$' -and $Matches[2] -eq $asset) {
-                $want = $Matches[1].ToLowerInvariant()
-                break
+            $want = $null
+            foreach ($line in Get-Content -LiteralPath (Join-Path $tmp 'SHA256SUMS.txt')) {
+                if ($line -match '^([0-9a-fA-F]{64})\s+\*?(\S.*?)\s*$' -and $Matches[2] -eq $asset) {
+                    $want = $Matches[1].ToLowerInvariant()
+                    break
+                }
             }
+            if (-not $want) { throw "install: no checksum for $asset in SHA256SUMS.txt" }
+            # Hash with .NET, not Get-FileHash: that is a module function, and it was not
+            # found when Windows PowerShell was started from PowerShell 7.
+            $stream = [System.IO.File]::OpenRead((Join-Path $tmp $asset))
+            try {
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try { $got = ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+            } finally { $stream.Dispose() }
+            if ($got -eq $want) { break }
+            if ($attempt -ge $attempts) { throw "install: checksum mismatch for ${asset}: expected $want, got $got" }
+            Write-Host 'Checksum mismatch; the latest release may have changed during the download. Trying once more.'
         }
-        if (-not $want) { throw "install: no checksum for $asset in SHA256SUMS.txt" }
-        # Hash with .NET, not Get-FileHash: that is a module function, and it was not
-        # found when Windows PowerShell was started from PowerShell 7.
-        $stream = [System.IO.File]::OpenRead((Join-Path $tmp $asset))
-        try {
-            $sha = [System.Security.Cryptography.SHA256]::Create()
-            try { $got = ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
-        } finally { $stream.Dispose() }
-        if ($got -ne $want) { throw "install: checksum mismatch for ${asset}: expected $want, got $got" }
         Write-Host 'Checksum verified'
 
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -102,10 +112,13 @@ function Install-GeminiNotebookCli {
             $present = @($entries | Where-Object { $_.TrimEnd('\') -ieq $dir.TrimEnd('\') })
             if ($present.Count -eq 0) {
                 [Environment]::SetEnvironmentVariable('Path', (($entries + $dir) -join ';'), 'User')
-                $env:Path = "$env:Path;$dir"
                 Write-Host "Added $dir to your user PATH. Open a new terminal to use it everywhere."
             }
         }
+        # This session's PATH is separate from the saved one: a terminal opened before
+        # an earlier install lacks the directory although the saved PATH has it.
+        $session = @($env:Path -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ieq $dir.TrimEnd('\') })
+        if ($session.Count -eq 0) { $env:Path = "$env:Path;$dir" }
         Write-Host "Run $name --help, then sign in as described in the Quick start of the README."
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
