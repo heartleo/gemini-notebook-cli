@@ -100,12 +100,17 @@ func sumLine(name string, data []byte) string {
 }
 
 // newRelease serves binary under asset, with a checksum file that lists the
-// other platforms as well so the script has to pick its own line.
-func newRelease(t *testing.T, asset string, binary []byte) (*release, string) {
+// other platforms as well so the script has to pick its own line. The options
+// change the release before the server starts: the handler reads its fields
+// without a lock, so nothing may write them afterwards.
+func newRelease(t *testing.T, asset string, binary []byte, options ...func(*release)) (*release, string) {
 	t.Helper()
 	r := &release{asset: asset, binary: binary}
 	sums := sumLine("gemini-notebook-cli-other-amd64", []byte("other")) + sumLine(asset, binary)
 	r.sums = []byte(sums)
+	for _, option := range options {
+		option(r)
+	}
 	server := httptest.NewServer(http.HandlerFunc(r.serve))
 	t.Cleanup(server.Close)
 	return r, server.URL
@@ -367,8 +372,7 @@ func TestLatestStartsOverOnceWhenTheReleaseChangesMidDownload(t *testing.T) {
 	for _, ins := range installers(t) {
 		stale := func() []byte { return []byte(sumLine(ins.asset, []byte("the previous release"))) }
 		t.Run(ins.name+"/latest recovers", func(t *testing.T) {
-			rel, base := newRelease(t, ins.asset, cli)
-			rel.staleSums = stale()
+			rel, base := newRelease(t, ins.asset, cli, func(r *release) { r.staleSums = stale() })
 			dir := t.TempDir()
 			res := ins.run(t, environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir))
 			if res.code != 0 {
@@ -382,8 +386,7 @@ func TestLatestStartsOverOnceWhenTheReleaseChangesMidDownload(t *testing.T) {
 			}
 		})
 		t.Run(ins.name+"/a pinned version does not start over", func(t *testing.T) {
-			rel, base := newRelease(t, ins.asset, cli)
-			rel.staleSums = stale()
+			rel, base := newRelease(t, ins.asset, cli, func(r *release) { r.staleSums = stale() })
 			dir := t.TempDir()
 			res := ins.run(t, environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir, "GEMINI_NOTEBOOK_CLI_VERSION=v0.1.0"))
 			if res.code == 0 || !strings.Contains(strings.ToLower(res.output), "checksum mismatch") {
@@ -397,8 +400,7 @@ func TestLatestStartsOverOnceWhenTheReleaseChangesMidDownload(t *testing.T) {
 			}
 		})
 		t.Run(ins.name+"/a tampered binary still fails", func(t *testing.T) {
-			rel, base := newRelease(t, ins.asset, cli)
-			rel.binary = append(append([]byte(nil), rel.binary...), 'x')
+			_, base := newRelease(t, ins.asset, cli, func(r *release) { r.binary = append(append([]byte(nil), r.binary...), 'x') })
 			dir := t.TempDir()
 			res := ins.run(t, environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir))
 			if res.code == 0 || !strings.Contains(strings.ToLower(res.output), "checksum mismatch") {
@@ -469,8 +471,7 @@ func TestRefusesADownloadThatFailsVerification(t *testing.T) {
 	for _, ins := range installers(t) {
 		for _, tt := range cases {
 			t.Run(ins.name+"/"+tt.name, func(t *testing.T) {
-				rel, base := newRelease(t, ins.asset, cli)
-				tt.prepare(rel)
+				_, base := newRelease(t, ins.asset, cli, tt.prepare)
 				dir := t.TempDir()
 				target := filepath.Join(dir, ins.target)
 				if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
