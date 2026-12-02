@@ -27,7 +27,21 @@ Chat, Deep Research, deletion, source-text retrieval, and artifact generation ar
 
 ## Install
 
-Requires Go 1.26.11 or later. With automatic toolchain selection enabled, Go downloads the required toolchain for this module.
+macOS and Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/heartleo/gemini-notebook-cli/main/scripts/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/heartleo/gemini-notebook-cli/main/scripts/install.ps1 | iex
+```
+
+The scripts install the latest release into `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\gemini-notebook-cli`) after checking the download against the release's `SHA256SUMS.txt`. Set `GEMINI_NOTEBOOK_CLI_VERSION`, for example to `v0.1.0`, to pick a release, and `GEMINI_NOTEBOOK_CLI_INSTALL_DIR` to pick the directory.
+
+With Go 1.26.11 or later (with automatic toolchain selection enabled, Go downloads the required toolchain for this module):
 
 ```sh
 go install github.com/heartleo/gemini-notebook-cli/cmd/gemini-notebook-cli@latest

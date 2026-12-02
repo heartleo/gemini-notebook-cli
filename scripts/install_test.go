@@ -1,0 +1,488 @@
+// Package scripts tests the installers in this directory. Each test runs the
+// real script against a fake release served from memory, so nothing contacts
+// GitHub, and checks what ends up on disk.
+package scripts
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	testVersion = "v0.0.0-installtest"
+	binaryName  = "gemini-notebook-cli"
+)
+
+var (
+	buildOnce sync.Once
+	cliPath   string
+	errCLI    error
+	buildDir  string
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if buildDir != "" {
+		_ = os.RemoveAll(buildDir)
+	}
+	os.Exit(code)
+}
+
+// cliBinary returns the program the fake release serves: a prebuilt one named
+// by GEMINI_NOTEBOOK_CLI_TEST_BINARY (for running a cross-compiled test binary
+// on a machine without Go), or one built from this module.
+func cliBinary(t *testing.T) string {
+	t.Helper()
+	buildOnce.Do(func() {
+		if prebuilt := os.Getenv("GEMINI_NOTEBOOK_CLI_TEST_BINARY"); prebuilt != "" {
+			cliPath = prebuilt
+			return
+		}
+		goTool, err := exec.LookPath("go")
+		if err != nil {
+			errCLI = fmt.Errorf("no go tool to build the CLI: %w", err)
+			return
+		}
+		buildDir, err = os.MkdirTemp("", "gnc-install-test-")
+		if err != nil {
+			errCLI = err
+			return
+		}
+		out := filepath.Join(buildDir, binaryName)
+		if runtime.GOOS == "windows" {
+			out += ".exe"
+		}
+		cmd := exec.Command(goTool, "build", "-trimpath", "-ldflags", "-X main._version="+testVersion, "-o", out, "./cmd/gemini-notebook-cli")
+		cmd.Dir = ".."
+		if output, err := cmd.CombinedOutput(); err != nil {
+			errCLI = fmt.Errorf("go build: %w\n%s", err, output)
+			return
+		}
+		cliPath = out
+	})
+	if errCLI != nil {
+		t.Skipf("cannot provide a CLI binary: %v", errCLI)
+	}
+	return cliPath
+}
+
+// release is a fake GitHub release: one binary, its checksum file, and a log of
+// the paths that were requested.
+type release struct {
+	asset    string
+	binary   []byte // served as the asset
+	sums     []byte // served as SHA256SUMS.txt
+	notFound bool   // answer 404 for the asset
+
+	mu       sync.Mutex
+	requests []string
+}
+
+func sumLine(name string, data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]) + "  " + name + "\n"
+}
+
+// newRelease serves binary under asset, with a checksum file that lists the
+// other platforms as well so the script has to pick its own line.
+func newRelease(t *testing.T, asset string, binary []byte) (*release, string) {
+	t.Helper()
+	r := &release{asset: asset, binary: binary}
+	sums := sumLine("gemini-notebook-cli-other-amd64", []byte("other")) + sumLine(asset, binary)
+	r.sums = []byte(sums)
+	server := httptest.NewServer(http.HandlerFunc(r.serve))
+	t.Cleanup(server.Close)
+	return r, server.URL
+}
+
+func (r *release) serve(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	r.requests = append(r.requests, req.URL.Path)
+	r.mu.Unlock()
+	file := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+	switch {
+	case file == "SHA256SUMS.txt":
+		_, _ = w.Write(r.sums)
+	case file == r.asset && !r.notFound:
+		_, _ = w.Write(r.binary)
+	default:
+		http.NotFound(w, req)
+	}
+}
+
+func (r *release) paths() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.requests...)
+}
+
+type result struct {
+	output string
+	code   int
+}
+
+func execute(t *testing.T, env []string, name string, args ...string) result {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = env
+	output, err := cmd.CombinedOutput()
+	code := 0
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("run %s: %v", name, err)
+		}
+		code = exit.ExitCode()
+	}
+	return result{output: string(output), code: code}
+}
+
+// installer is one script on one platform.
+type installer struct {
+	name   string
+	asset  string
+	target string // file name of the installed program
+	run    func(t *testing.T, env []string, args ...string) result
+	shell  bool
+}
+
+func installers(t *testing.T) []installer {
+	t.Helper()
+	var list []installer
+	switch runtime.GOOS {
+	case "linux", "darwin":
+		sh, err := exec.LookPath("sh")
+		if err == nil && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") {
+			list = append(list, installer{
+				name:   "install.sh",
+				asset:  binaryName + "-" + runtime.GOOS + "-" + runtime.GOARCH,
+				target: binaryName,
+				shell:  true,
+				run: func(t *testing.T, env []string, args ...string) result {
+					return execute(t, env, sh, append([]string{"install.sh"}, args...)...)
+				},
+			})
+		}
+	case "windows":
+		ps, err := exec.LookPath("powershell.exe")
+		if err == nil {
+			list = append(list, installer{
+				name:   "install.ps1",
+				asset:  binaryName + "-windows-amd64.exe",
+				target: binaryName + ".exe",
+				run: func(t *testing.T, env []string, args ...string) result {
+					base := []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "install.ps1"}
+					return execute(t, env, ps, append(base, args...)...)
+				},
+			})
+		}
+	}
+	if len(list) == 0 {
+		t.Skip("no installer can run on this platform")
+	}
+	return list
+}
+
+// environment is the process environment without any installer setting, plus
+// the given variables. The shell script gets a throwaway HOME, and the
+// PowerShell script is told to leave the user PATH alone.
+func environment(ins installer, home string, extra ...string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GEMINI_NOTEBOOK_CLI_") && !(ins.shell && strings.HasPrefix(kv, "HOME=")) {
+			env = append(env, kv)
+		}
+	}
+	if ins.shell {
+		env = append(env, "HOME="+home)
+	} else {
+		env = append(env, "GEMINI_NOTEBOOK_CLI_NO_PATH_UPDATE=1")
+	}
+	return append(env, extra...)
+}
+
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func entries(t *testing.T, dir string) []string {
+	t.Helper()
+	list, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range list {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestInstallsAndVerifiesTheDownload(t *testing.T) {
+	t.Parallel()
+	cli := readFile(t, cliBinary(t))
+	for _, ins := range installers(t) {
+		t.Run(ins.name, func(t *testing.T) {
+			rel, base := newRelease(t, ins.asset, cli)
+			dir := filepath.Join(t.TempDir(), "bin")
+			res := ins.run(t, environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir))
+			if res.code != 0 {
+				t.Fatalf("exit %d: %s", res.code, res.output)
+			}
+			target := filepath.Join(dir, ins.target)
+			if string(readFile(t, target)) != string(cli) {
+				t.Fatal("the installed file is not the served binary")
+			}
+			if got := entries(t, dir); len(got) != 1 {
+				t.Fatalf("install left extra files: %v", got)
+			}
+			for _, want := range []string{"/latest/download/" + ins.asset, "/latest/download/SHA256SUMS.txt"} {
+				if !slices.Contains(rel.paths(), want) {
+					t.Errorf("never requested %s; requested %v", want, rel.paths())
+				}
+			}
+			ran := execute(t, os.Environ(), target, "--version")
+			if ran.code != 0 || !strings.Contains(ran.output, testVersion) {
+				t.Fatalf("installed program does not run: %+v", ran)
+			}
+			if !strings.Contains(res.output, "Checksum verified") || !strings.Contains(res.output, testVersion) {
+				t.Errorf("output does not report the verification and the version: %s", res.output)
+			}
+		})
+	}
+}
+
+func TestPinnedVersionIsFetchedFromItsOwnPath(t *testing.T) {
+	t.Parallel()
+	cli := readFile(t, cliBinary(t))
+	for _, ins := range installers(t) {
+		for _, version := range []string{"v0.1.0", "0.1.0", "v1.2.3-rc.1"} {
+			t.Run(ins.name+"/"+version, func(t *testing.T) {
+				rel, base := newRelease(t, ins.asset, cli)
+				dir := t.TempDir()
+				res := ins.run(t, environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir, "GEMINI_NOTEBOOK_CLI_VERSION="+version))
+				if res.code != 0 {
+					t.Fatalf("exit %d: %s", res.code, res.output)
+				}
+				tag := "v" + strings.TrimPrefix(version, "v")
+				if !slices.Contains(rel.paths(), "/download/"+tag+"/"+ins.asset) {
+					t.Fatalf("expected /download/%s/..., requested %v", tag, rel.paths())
+				}
+			})
+		}
+	}
+}
+
+func TestReplacesAnExistingInstall(t *testing.T) {
+	t.Parallel()
+	cli := readFile(t, cliBinary(t))
+	for _, ins := range installers(t) {
+		t.Run(ins.name, func(t *testing.T) {
+			_, base := newRelease(t, ins.asset, cli)
+			dir := t.TempDir()
+			target := filepath.Join(dir, ins.target)
+			if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			res := ins.run(t, environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir))
+			if res.code != 0 {
+				t.Fatalf("exit %d: %s", res.code, res.output)
+			}
+			if string(readFile(t, target)) != string(cli) {
+				t.Fatal("the old file was not replaced")
+			}
+			if got := entries(t, dir); len(got) != 1 {
+				t.Fatalf("a staging file was left behind: %v", got)
+			}
+		})
+	}
+}
+
+// A download that does not match its checksum must install nothing and leave
+// an existing install untouched.
+func TestRefusesADownloadThatFailsVerification(t *testing.T) {
+	t.Parallel()
+	cli := readFile(t, cliBinary(t))
+	cases := []struct {
+		name    string
+		prepare func(r *release)
+		want    string
+	}{
+		{"tampered binary", func(r *release) { r.binary = append(append([]byte(nil), r.binary...), 'x') }, "checksum mismatch"},
+		{"no entry for this platform", func(r *release) { r.sums = []byte(sumLine("gemini-notebook-cli-other-amd64", []byte("other"))) }, "no checksum"},
+		{"asset missing", func(r *release) { r.notFound = true }, "download failed"},
+	}
+	for _, ins := range installers(t) {
+		for _, tt := range cases {
+			t.Run(ins.name+"/"+tt.name, func(t *testing.T) {
+				rel, base := newRelease(t, ins.asset, cli)
+				tt.prepare(rel)
+				dir := t.TempDir()
+				target := filepath.Join(dir, ins.target)
+				if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				res := ins.run(t, environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir))
+				if res.code == 0 {
+					t.Fatalf("installed despite the failure: %s", res.output)
+				}
+				if !strings.Contains(strings.ToLower(res.output), tt.want) {
+					t.Errorf("output does not say %q: %s", tt.want, res.output)
+				}
+				if string(readFile(t, target)) != "old" {
+					t.Error("the existing install was modified")
+				}
+				if got := entries(t, dir); len(got) != 1 {
+					t.Errorf("files were added to the install directory: %v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestRejectsBadInputBeforeAnyRequest(t *testing.T) {
+	t.Parallel()
+	cli := readFile(t, cliBinary(t))
+	cases := []struct {
+		name string
+		env  func(base string) []string
+		want string
+	}{
+		{"version with shell characters", func(string) []string { return []string{"GEMINI_NOTEBOOK_CLI_VERSION=v1;touch x"} }, "invalid version"},
+		{"version that is not a version", func(string) []string { return []string{"GEMINI_NOTEBOOK_CLI_VERSION=main"} }, "invalid version"},
+		{"plain http to a remote host", func(string) []string { return []string{"GEMINI_NOTEBOOK_CLI_BASE_URL=http://example.org/releases"} }, "https"},
+		{"a scheme that is not http", func(string) []string { return []string{"GEMINI_NOTEBOOK_CLI_BASE_URL=ftp://example.org"} }, "https"},
+	}
+	for _, ins := range installers(t) {
+		for _, tt := range cases {
+			t.Run(ins.name+"/"+tt.name, func(t *testing.T) {
+				rel, base := newRelease(t, ins.asset, cli)
+				dir := filepath.Join(t.TempDir(), "bin")
+				env := environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir)
+				env = append(env, tt.env(base)...) // a later entry wins
+				res := ins.run(t, env)
+				if res.code == 0 {
+					t.Fatalf("accepted bad input: %s", res.output)
+				}
+				if !strings.Contains(strings.ToLower(res.output), tt.want) {
+					t.Errorf("output does not say %q: %s", tt.want, res.output)
+				}
+				if len(rel.paths()) != 0 || len(entries(t, dir)) != 0 {
+					t.Errorf("work started before the input was rejected: requests %v, files %v", rel.paths(), entries(t, dir))
+				}
+			})
+		}
+	}
+}
+
+// The shell script has command-line flags and a PATH hint; the PowerShell one
+// is configured through the environment only.
+func TestShellFlagsDefaultsAndPathHint(t *testing.T) {
+	t.Parallel()
+	cli := readFile(t, cliBinary(t))
+	var ins *installer
+	for _, candidate := range installers(t) {
+		if candidate.shell {
+			ins = &candidate
+		}
+	}
+	if ins == nil {
+		t.Skip("the shell installer does not run here")
+	}
+
+	t.Run("flags", func(t *testing.T) {
+		rel, base := newRelease(t, ins.asset, cli)
+		dir := filepath.Join(t.TempDir(), "flagged")
+		res := ins.run(t, environment(*ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base), "--dir", dir, "--version", "v0.1.0")
+		if res.code != 0 || !slices.Contains(rel.paths(), "/download/v0.1.0/"+ins.asset) {
+			t.Fatalf("exit %d, requests %v: %s", res.code, rel.paths(), res.output)
+		}
+		if _, err := os.Stat(filepath.Join(dir, binaryName)); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("default directory is under HOME", func(t *testing.T) {
+		_, base := newRelease(t, ins.asset, cli)
+		home := t.TempDir()
+		res := ins.run(t, environment(*ins, home, "GEMINI_NOTEBOOK_CLI_BASE_URL="+base))
+		if res.code != 0 {
+			t.Fatalf("exit %d: %s", res.code, res.output)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".local", "bin", binaryName)); err != nil {
+			t.Fatalf("not installed under $HOME/.local/bin: %v\n%s", err, res.output)
+		}
+	})
+
+	t.Run("path hint", func(t *testing.T) {
+		_, base := newRelease(t, ins.asset, cli)
+		dir := filepath.Join(t.TempDir(), "bin")
+		off := ins.run(t, environment(*ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir))
+		if !strings.Contains(off.output, "export PATH=") {
+			t.Errorf("no PATH hint although the directory is not on PATH: %s", off.output)
+		}
+		on := ins.run(t, environment(*ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH")))
+		if strings.Contains(on.output, "is not on your PATH") {
+			t.Errorf("a PATH hint although the directory is on PATH: %s", on.output)
+		}
+	})
+
+	t.Run("help and bad options", func(t *testing.T) {
+		env := environment(*ins, t.TempDir())
+		if help := ins.run(t, env, "--help"); help.code != 0 || !strings.Contains(help.output, "Usage:") {
+			t.Errorf("--help: %+v", help)
+		}
+		for _, args := range [][]string{{"--nope"}, {"--version"}, {"--dir"}} {
+			if res := ins.run(t, env, args...); res.code == 0 {
+				t.Errorf("%v was accepted: %s", args, res.output)
+			}
+		}
+	})
+
+	// All work is inside main, called on the last line, so a download cut short
+	// must install nothing and must not even start.
+	t.Run("a truncated script does nothing", func(t *testing.T) {
+		rel, base := newRelease(t, ins.asset, cli)
+		full := string(readFile(t, "install.sh"))
+		lastCall := strings.LastIndex(full, "main \"$@\"")
+		if lastCall < 0 {
+			t.Fatal("install.sh does not end with a call to main")
+		}
+		for name, cut := range map[string]int{"before the call to main": lastCall, "in the middle": len(full) / 2} {
+			dir := filepath.Join(t.TempDir(), "bin")
+			script := filepath.Join(t.TempDir(), "install.sh")
+			if err := os.WriteFile(script, []byte(full[:cut]), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			sh, _ := exec.LookPath("sh")
+			execute(t, environment(*ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir), sh, script)
+			if len(rel.paths()) != 0 || len(entries(t, dir)) != 0 {
+				t.Errorf("cut %s: requests %v, files %v", name, rel.paths(), entries(t, dir))
+			}
+		}
+	})
+}
