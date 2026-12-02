@@ -322,6 +322,21 @@ func TestReplacesAnExistingInstall(t *testing.T) {
 	}
 }
 
+// On the Windows runner of CI, Windows PowerShell is started from PowerShell 7
+// and Get-FileHash, a function of the Utility module, was not found, so the
+// installer failed there although it passed everywhere else. The installer
+// hashes with .NET instead and must not depend on module functions.
+func TestPowerShellInstallerDoesNotUseGetFileHash(t *testing.T) {
+	t.Parallel()
+	number := 0
+	for line := range strings.Lines(string(readFile(t, "install.ps1"))) {
+		number++
+		if code := strings.TrimSpace(line); !strings.HasPrefix(code, "#") && strings.Contains(code, "Get-FileHash") {
+			t.Fatalf("install.ps1 line %d calls Get-FileHash; hash with System.Security.Cryptography.SHA256 instead", number)
+		}
+	}
+}
+
 // A download that does not match its checksum must install nothing and leave
 // an existing install untouched.
 func TestRefusesADownloadThatFailsVerification(t *testing.T) {

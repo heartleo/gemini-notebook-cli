@@ -70,7 +70,13 @@ function Install-GeminiNotebookCli {
             }
         }
         if (-not $want) { throw "install: no checksum for $asset in SHA256SUMS.txt" }
-        $got = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $tmp $asset)).Hash.ToLowerInvariant()
+        # Hash with .NET, not Get-FileHash: that is a module function, and it was not
+        # found when Windows PowerShell was started from PowerShell 7.
+        $stream = [System.IO.File]::OpenRead((Join-Path $tmp $asset))
+        try {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try { $got = ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+        } finally { $stream.Dispose() }
         if ($got -ne $want) { throw "install: checksum mismatch for ${asset}: expected $want, got $got" }
         Write-Host 'Checksum verified'
 
