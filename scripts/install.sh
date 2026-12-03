@@ -95,9 +95,18 @@ check_base() {
 	esac
 }
 
+# curl follows a redirect from HTTPS to plain HTTP unless told not to, and then a
+# network attacker could swap the binary and its checksum together. With an
+# HTTPS base ($strict) redirects may only lead to HTTPS. A loopback test server
+# is exempt. wget has no such control: 1.21.2 follows the redirect even with
+# --https-only, so a machine that has only wget gets no protection here.
 fetch() {
 	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL --retry 3 -o "$2" "$1" || die "download failed: $1"
+		if [ -n "$strict" ]; then
+			curl -fsSL --retry 3 --proto-redir =https -o "$2" "$1" || die "download failed: $1"
+		else
+			curl -fsSL --retry 3 -o "$2" "$1" || die "download failed: $1"
+		fi
 	elif command -v wget >/dev/null 2>&1; then
 		wget -q -O "$2" "$1" || die "download failed: $1"
 	else
@@ -148,6 +157,8 @@ main() {
 	version=$(normalize_version "$version")
 	base=${base%/}
 	check_base "$base"
+	strict=
+	case "$base" in https://*) strict=1 ;; esac
 	os=$(detect_os)
 	arch=$(detect_arch "$os")
 	asset=$NAME-$os-$arch

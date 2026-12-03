@@ -52,6 +52,46 @@ function Install-GeminiNotebookCli {
     $asset = "$name-windows-amd64.exe"
     $url = if ($version -eq 'latest') { "$base/latest/download" } else { "$base/download/$version" }
 
+    # Invoke-WebRequest follows a redirect from HTTPS to plain HTTP, and then a
+    # network attacker could swap the binary and its checksum together. With an
+    # HTTPS base each hop is checked before it is requested, so a hop to anything
+    # but HTTPS is never contacted. A loopback test server is exempt.
+    $strict = $base -match '^https://'
+    $get = {
+        param($from, $to)
+        $uri = $from
+        for ($hop = 0; $hop -le 10; $hop++) {
+            if ($strict -and $uri -notmatch '^https://') { throw "redirected to a URL that is not https: $uri" }
+            $request = [System.Net.HttpWebRequest]::Create($uri)
+            $request.AllowAutoRedirect = $false
+            $request.UserAgent = "$name-install"
+            try {
+                $response = $request.GetResponse()
+            } catch [System.Net.WebException] {
+                $response = $_.Exception.Response
+                if (-not $response) { throw }
+                $failed = [int]$response.StatusCode
+                if ($failed -lt 300 -or $failed -ge 400) { $response.Close(); throw }
+            }
+            try {
+                $status = [int]$response.StatusCode
+                $location = $response.Headers['Location']
+                if ($status -ge 300 -and $status -lt 400 -and $location) {
+                    $uri = (New-Object System.Uri((New-Object System.Uri($uri)), $location)).AbsoluteUri
+                    continue
+                }
+                if ($status -lt 200 -or $status -ge 300) { throw "unexpected HTTP status $status from $uri" }
+                $source = $response.GetResponseStream()
+                $target = [System.IO.File]::Create($to)
+                try { $source.CopyTo($target) } finally { $target.Dispose(); $source.Dispose() }
+                return
+            } finally {
+                $response.Close()
+            }
+        }
+        throw 'too many redirects'
+    }
+
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("$name-install-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
@@ -63,7 +103,7 @@ function Install-GeminiNotebookCli {
             Write-Host "Downloading $asset ($version)"
             foreach ($file in @($asset, 'SHA256SUMS.txt')) {
                 try {
-                    Invoke-WebRequest -Uri "$url/$file" -OutFile (Join-Path $tmp $file) -UseBasicParsing
+                    & $get "$url/$file" (Join-Path $tmp $file)
                 } catch {
                     throw "install: download failed: $url/$file ($($_.Exception.Message))"
                 }

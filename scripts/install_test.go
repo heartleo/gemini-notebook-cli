@@ -7,12 +7,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -105,15 +107,56 @@ func sumLine(name string, data []byte) string {
 // without a lock, so nothing may write them afterwards.
 func newRelease(t *testing.T, asset string, binary []byte, options ...func(*release)) (*release, string) {
 	t.Helper()
+	r := makeRelease(asset, binary, options...)
+	server := httptest.NewServer(http.HandlerFunc(r.serve))
+	t.Cleanup(server.Close)
+	return r, server.URL
+}
+
+func makeRelease(asset string, binary []byte, options ...func(*release)) *release {
 	r := &release{asset: asset, binary: binary}
 	sums := sumLine("gemini-notebook-cli-other-amd64", []byte("other")) + sumLine(asset, binary)
 	r.sums = []byte(sums)
 	for _, option := range options {
 		option(r)
 	}
-	server := httptest.NewServer(http.HandlerFunc(r.serve))
+	return r
+}
+
+// newTLSServer serves handler over HTTPS with the certificate that httptest
+// builds in, and returns its URL and a file holding that certificate in PEM
+// form, for a client that has to be told to trust it.
+func newTLSServer(t *testing.T, handler http.Handler) (url, certFile string) {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
 	t.Cleanup(server.Close)
-	return r, server.URL
+	certFile = filepath.Join(t.TempDir(), "server.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	if err := os.WriteFile(certFile, pemBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return server.URL, certFile
+}
+
+// runTrusting runs the installer against a test server whose certificate no
+// system trusts. The shell installer's downloaders read the certificate from
+// the environment; for PowerShell the test sets the validation callback in the
+// process before the script runs, so the script itself needs no test hook.
+func runTrusting(t *testing.T, ins installer, env []string, certFile string) result {
+	t.Helper()
+	if ins.shell {
+		return ins.run(t, append(env, "CURL_CA_BUNDLE="+certFile, "SSL_CERT_FILE="+certFile))
+	}
+	ps, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		t.Skip("no Windows PowerShell")
+	}
+	// A script block would run on a network thread that has no runspace, so the
+	// callback is compiled C#.
+	command := "Add-Type -TypeDefinition 'using System.Net.Security; public static class TrustAll { public static RemoteCertificateValidationCallback Callback = delegate { return true; }; }'; " +
+		"[Net.ServicePointManager]::ServerCertificateValidationCallback = [TrustAll]::Callback; " +
+		"try { & ./install.ps1 } catch { Write-Output ('ERROR: ' + $_.Exception.Message); exit 1 }"
+	return execute(t, env, ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command)
 }
 
 func (r *release) serve(w http.ResponseWriter, req *http.Request) {
@@ -405,6 +448,73 @@ func TestLatestStartsOverOnceWhenTheReleaseChangesMidDownload(t *testing.T) {
 			res := ins.run(t, environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir))
 			if res.code == 0 || !strings.Contains(strings.ToLower(res.output), "checksum mismatch") {
 				t.Fatalf("a tampered download was accepted: %+v", res)
+			}
+			if got := entries(t, dir); len(got) != 0 {
+				t.Errorf("files were installed: %v", got)
+			}
+		})
+	}
+}
+
+// The HTTPS check looks at the base URL only, but a download can be redirected.
+// GitHub does redirect release assets, to another HTTPS host, and that must keep
+// working; a redirect to plain HTTP lets a network attacker swap the binary and
+// its checksum, so it must be refused before anything is requested from there.
+func TestRedirectsMustStayOnHTTPS(t *testing.T) {
+	t.Parallel()
+	cli := readFile(t, cliBinary(t))
+	for _, ins := range installers(t) {
+		// The server asked first serves the checksum file itself and sends the
+		// asset on to redirectTo, or serves it too when that is nil.
+		serveAt := func(t *testing.T, redirectTo func(file string) string) (base, certFile string) {
+			direct := makeRelease(ins.asset, cli)
+			return newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if file := path.Base(r.URL.Path); file == ins.asset && redirectTo != nil {
+					http.Redirect(w, r, redirectTo(file), http.StatusFound)
+					return
+				}
+				direct.serve(w, r)
+			}))
+		}
+		install := func(t *testing.T, base, certFile string) (result, string) {
+			dir := filepath.Join(t.TempDir(), "bin")
+			env := environment(ins, t.TempDir(), "GEMINI_NOTEBOOK_CLI_BASE_URL="+base, "GEMINI_NOTEBOOK_CLI_INSTALL_DIR="+dir)
+			return runTrusting(t, ins, env, certFile), dir
+		}
+		// Without this, a failure below could be the test certificate being refused.
+		control := func(t *testing.T) {
+			base, certFile := serveAt(t, nil)
+			if res, _ := install(t, base, certFile); res.code != 0 {
+				t.Skipf("the test certificate cannot be trusted here: %s", res.output)
+			}
+		}
+
+		t.Run(ins.name+"/to another https host is followed", func(t *testing.T) {
+			control(t)
+			other := makeRelease(ins.asset, cli)
+			otherURL, _ := newTLSServer(t, http.HandlerFunc(other.serve))
+			base, certFile := serveAt(t, func(file string) string { return otherURL + "/elsewhere/" + file })
+			res, dir := install(t, base, certFile)
+			if res.code != 0 {
+				t.Fatalf("exit %d: %s", res.code, res.output)
+			}
+			if string(readFile(t, filepath.Join(dir, ins.target))) != string(cli) {
+				t.Fatal("the installed file is not the served binary")
+			}
+			if got := other.paths(); len(got) != 1 {
+				t.Errorf("the redirect target was asked %v, want the asset once", got)
+			}
+		})
+		t.Run(ins.name+"/to plain http is refused", func(t *testing.T) {
+			control(t)
+			plain, plainURL := newRelease(t, ins.asset, cli)
+			base, certFile := serveAt(t, func(file string) string { return plainURL + "/elsewhere/" + file })
+			res, dir := install(t, base, certFile)
+			if res.code == 0 {
+				t.Fatalf("followed a redirect to plain http: %s", res.output)
+			}
+			if got := plain.paths(); len(got) != 0 {
+				t.Errorf("the plain http server was asked: %v", got)
 			}
 			if got := entries(t, dir); len(got) != 0 {
 				t.Errorf("files were installed: %v", got)
